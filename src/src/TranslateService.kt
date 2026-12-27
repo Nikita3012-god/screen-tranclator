@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -35,11 +36,14 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 class TranslateService : Service() {
+
+    private class Item(val text: String, val box: Rect)
+
+    private val autoMs = 1000L
 
     private var wm: WindowManager? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -54,6 +58,11 @@ class TranslateService : Service() {
     private var modelReady = false
     private var sw = 0
     private var sh = 0
+
+    private val cache = HashMap<String, String>()
+    private var lastItems: List<Item> = emptyList()
+    private var lastSeen: Set<String> = emptySet()
+    private var shownSig = ""
 
     private val recognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -102,6 +111,11 @@ class TranslateService : Service() {
         )
         buildOverlay()
         prepareModel()
+
+        auto = true
+        autoBtn?.setTextColor(Color.GREEN)
+        handler.removeCallbacks(autoRunnable)
+        handler.post(autoRunnable)
         return START_NOT_STICKY
     }
 
@@ -210,9 +224,9 @@ class TranslateService : Service() {
                 return true
             }
         })
-        val tBtn = makeBtn("T") { translateScreen() }
+        val tBtn = makeBtn("T") { translateScreen(true) }
         val aBtn = makeBtn("A") { toggleAuto() }
-        val xBtn = makeBtn("✕") { clearTranslations() }
+        val xBtn = makeBtn("✕") { stopAutoAndClear() }
         autoBtn = aBtn
 
         c.addView(handle)
@@ -234,38 +248,54 @@ class TranslateService : Service() {
             }
     }
 
-    private fun toggleAuto() {
-        auto = !auto
-        autoBtn?.setTextColor(if (auto) Color.GREEN else Color.WHITE)
-        if (auto) handler.post(autoRunnable)
-    }
-
     private val autoRunnable = object : Runnable {
         override fun run() {
             if (!auto) return
-            if (!busy) translateScreen()
-            handler.postDelayed(this, 3000)
+            if (!busy && modelReady) translateScreen(false)
+            handler.postDelayed(this, autoMs)
         }
     }
 
-    private fun clearTranslations() {
-        auto = false
-        autoBtn?.setTextColor(Color.WHITE)
-        layer?.removeAllViews()
+    private fun toggleAuto() {
+        auto = !auto
+        autoBtn?.setTextColor(if (auto) Color.GREEN else Color.WHITE)
+        if (auto) {
+            handler.removeCallbacks(autoRunnable)
+            handler.post(autoRunnable)
+        } else {
+            clearLayer()
+        }
     }
 
-    private fun translateScreen() {
+    private fun stopAutoAndClear() {
+        auto = false
+        autoBtn?.setTextColor(Color.WHITE)
+        clearLayer()
+    }
+
+    private fun clearLayer() {
+        layer?.removeAllViews()
+        shownSig = ""
+    }
+
+    private fun translateScreen(manual: Boolean) {
         if (busy) return
         if (!modelReady) {
-            toast("Модель ещё загружается, нужен интернет")
-            prepareModel()
+            if (manual) {
+                toast("Модель ещё загружается, нужен интернет")
+                prepareModel()
+            }
             return
         }
         busy = true
         ensureSize()
-        controls?.visibility = View.INVISIBLE
-        layer?.visibility = View.INVISIBLE
-        handler.postDelayed({ grab(0) }, 250)
+        val l = layer
+        if (l != null && l.childCount > 0) {
+            l.visibility = View.INVISIBLE
+            handler.postDelayed({ grab(0, manual, true) }, 120)
+        } else {
+            grab(0, manual, false)
+        }
     }
 
     private fun ensureSize() {
@@ -282,19 +312,20 @@ class TranslateService : Service() {
         }
     }
 
-    private fun grab(tries: Int) {
+    private fun grab(tries: Int, manual: Boolean, hidden: Boolean) {
         val img = try {
             reader?.acquireLatestImage()
         } catch (e: Exception) {
             null
         }
         if (img == null) {
-            if (tries < 15) {
-                handler.postDelayed({ grab(tries + 1) }, 100)
-            } else {
-                if (!auto) toast("Не удалось получить кадр экрана")
-                finishCycle()
+            if (hidden && tries < 10) {
+                handler.postDelayed({ grab(tries + 1, manual, true) }, 60)
+                return
             }
+            // Новых кадров нет: экран не менялся, используем прошлый результат
+            layer?.visibility = View.VISIBLE
+            process(lastItems, manual)
             return
         }
         val bmp = try {
@@ -302,7 +333,8 @@ class TranslateService : Service() {
         } finally {
             img.close()
         }
-        recognize(bmp)
+        layer?.visibility = View.VISIBLE
+        recognize(bmp, manual)
     }
 
     private fun toBitmap(image: Image): Bitmap {
@@ -319,20 +351,20 @@ class TranslateService : Service() {
         return cropped
     }
 
-    private fun recognize(bmp: Bitmap) {
+    private fun hasCyrillic(t: String): Boolean = t.any { it in '\u0400'..'\u04FF' }
+
+    private fun recognize(bmp: Bitmap, manual: Boolean) {
         recognizer.process(InputImage.fromBitmap(bmp, 0))
             .addOnSuccessListener { res ->
                 bmp.recycle()
-                val blocks = res.textBlocks.filter { b ->
-                    b.boundingBox != null && b.text.count { it.isLetter() } >= 2
+                val items = res.textBlocks.mapNotNull { b ->
+                    val r = b.boundingBox
+                    val t = b.text.replace("\n", " ").trim()
+                    if (r == null || t.count { it.isLetter() } < 2 || hasCyrillic(t)) null
+                    else Item(t, r)
                 }
-                if (blocks.isEmpty()) {
-                    layer?.removeAllViews()
-                    if (!auto) toast("Текст не найден")
-                    finishCycle()
-                    return@addOnSuccessListener
-                }
-                translateBlocks(blocks)
+                lastItems = items
+                process(items, manual)
             }
             .addOnFailureListener {
                 bmp.recycle()
@@ -340,30 +372,50 @@ class TranslateService : Service() {
             }
     }
 
-    private fun translateBlocks(blocks: List<Text.TextBlock>) {
-        val results = arrayOfNulls<String>(blocks.size)
+    private fun process(items: List<Item>, manual: Boolean) {
+        val current = items.map { it.text }.toSet()
+        // Текст показываем, только если он не менялся между двумя проходами
+        val stable = if (manual) items else items.filter { lastSeen.contains(it.text) }
+        lastSeen = current
+
+        if (items.isEmpty() && manual) toast("Текст не найден")
+        if (stable.isEmpty()) {
+            clearLayer()
+            finishCycle()
+            return
+        }
+
+        val need = stable.map { it.text }.filter { !cache.containsKey(it) }.distinct()
+        if (need.isEmpty()) {
+            render(stable)
+            return
+        }
         var done = 0
-        for ((i, b) in blocks.withIndex()) {
-            translator.translate(b.text.replace("\n", " "))
-                .addOnCompleteListener { t ->
-                    results[i] = if (t.isSuccessful) t.result else null
-                    done++
-                    if (done == blocks.size) render(blocks, results)
-                }
+        for (t in need) {
+            translator.translate(t).addOnCompleteListener { task ->
+                if (task.isSuccessful) cache[t] = task.result
+                done++
+                if (done == need.size) render(stable)
+            }
         }
     }
 
-    private fun render(blocks: List<Text.TextBlock>, results: Array<String?>) {
+    private fun render(stable: List<Item>) {
         val l = layer
         if (l == null) {
             finishCycle()
             return
         }
+        if (cache.size > 500) cache.clear()
+        val sig = stable.joinToString("|") { it.text + "@" + it.box.flattenToString() }
+        if (sig == shownSig && l.childCount > 0) {
+            finishCycle()
+            return
+        }
         l.removeAllViews()
         val d = resources.displayMetrics.density
-        for (i in blocks.indices) {
-            val box = blocks[i].boundingBox ?: continue
-            val txt = results[i] ?: continue
+        for (it in stable) {
+            val txt = cache[it.text] ?: continue
             val tv = TextView(this)
             tv.text = txt
             tv.setTextColor(Color.WHITE)
@@ -374,19 +426,19 @@ class TranslateService : Service() {
                 8, 22, 1, TypedValue.COMPLEX_UNIT_SP
             )
             val lp = FrameLayout.LayoutParams(
-                maxOf(box.width(), (80 * d).toInt()),
-                maxOf(box.height(), (28 * d).toInt())
+                maxOf(it.box.width(), (80 * d).toInt()),
+                maxOf(it.box.height(), (28 * d).toInt())
             )
-            lp.leftMargin = box.left
-            lp.topMargin = box.top
+            lp.leftMargin = it.box.left
+            lp.topMargin = it.box.top
             l.addView(tv, lp)
         }
+        shownSig = sig
         finishCycle()
     }
 
     private fun finishCycle() {
         layer?.visibility = View.VISIBLE
-        controls?.visibility = View.VISIBLE
         busy = false
     }
 
